@@ -1,9 +1,33 @@
-
 const express = require('express');
 const router = express.Router();
 const axios = require('axios');
-const { doc, getDoc, collection, getDocs, query, where } = require('firebase/firestore');
+const { doc, getDoc, collection, getDocs, query, where, runTransaction, serverTimestamp } = require('firebase/firestore');
 const { getHeaderAndSidebar, getModalsHTML, getModalScriptsJS } = require('../frontend/uiComponents');
+
+function toNum(v, fallback = 0) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+}
+
+function formatWalletDoc(id, d = {}) {
+    const balance = toNum(d.balance ?? d.points, 0);
+    const exposure = toNum(d.exposure, 0);
+    const pnl = toNum(d.pnl, 0);
+    return {
+        username: d.username || id,
+        role: d.role || d.accountType || 'Client',
+        balance,
+        points: balance,
+        exposure,
+        availableBalance: Math.max(0, balance - exposure),
+        pnl,
+        creditRef: toNum(d.creditRef, 0),
+        exposureLimit: toNum(d.exposureLimit, 0),
+        userActive: d.userActive !== false,
+        betActive: d.betActive !== false,
+        createdBy: d.createdBy || 'Soniexchange'
+    };
+}
 
 function setupApiRoutes(db) {
     // SEARCH USERS API (REALTIME)
@@ -19,20 +43,20 @@ function setupApiRoutes(db) {
                 const querySnapshot = await getDocs(collection(db, "users"));
                 querySnapshot.forEach((docItem) => {
                     if (docItem.id !== 'Soniexchange') {
-                        usersList.push({ username: docItem.id, ...docItem.data() });
+                        usersList.push(formatWalletDoc(docItem.id, docItem.data()));
                     }
                 });
             } else {
                 const queryRef = query(collection(db, "users"), where("createdBy", "==", loggedInUser));
                 const querySnapshot = await getDocs(queryRef);
                 querySnapshot.forEach((docItem) => {
-                    usersList.push({ username: docItem.id, ...docItem.data() });
+                    usersList.push(formatWalletDoc(docItem.id, docItem.data()));
                 });
             }
 
             const filtered = usersList.filter(u => u.username.toLowerCase().includes(q));
             res.json(filtered);
-        } catch(err) {
+        } catch (err) {
             console.error(err);
             res.json([]);
         }
@@ -48,12 +72,149 @@ function setupApiRoutes(db) {
             const docSnap = await getDoc(userRef);
 
             if (docSnap.exists()) {
-                return res.json({ success: true, user: docSnap.data() });
+                return res.json({ success: true, user: formatWalletDoc(docSnap.id, docSnap.data()) });
             }
             res.json({ success: false });
-        } catch(err) {
+        } catch (err) {
             console.error(err);
             res.json({ success: false });
+        }
+    });
+
+    // LIVE WALLET STATE FOR ANY CLIENT / GAME / ADMIN
+    router.get('/api/wallet/:username', async (req, res) => {
+        const username = (req.params.username || '').trim();
+        if (!username) return res.status(400).json({ success: false, error: 'username required' });
+
+        try {
+            const userRef = doc(db, 'users', username);
+            const docSnap = await getDoc(userRef);
+            if (!docSnap.exists()) {
+                return res.status(404).json({ success: false, error: 'User not found' });
+            }
+            return res.json({ success: true, wallet: formatWalletDoc(docSnap.id, docSnap.data()) });
+        } catch (err) {
+            console.error('Get wallet error:', err);
+            res.status(500).json({ success: false, error: err.message });
+        }
+    });
+
+    // PLACE BET IN ANY GAME / MATCH -> LOCK BALANCE & ADD EXPOSURE (+)
+    router.post('/api/wallet/bet', async (req, res) => {
+        const { username, amount, game, matchId } = req.body || {};
+        const stake = toNum(amount, 0);
+        const cleanUser = String(username || '').trim();
+
+        if (!cleanUser || stake <= 0) {
+            return res.status(400).json({ success: false, error: 'Valid username and stake amount required' });
+        }
+
+        try {
+            const userRef = doc(db, 'users', cleanUser);
+
+            const wallet = await runTransaction(db, async (tx) => {
+                const snap = await tx.get(userRef);
+                if (!snap.exists()) {
+                    throw new Error('User not found');
+                }
+                const d = snap.data() || {};
+                if (d.userActive === false || d.betActive === false) {
+                    throw new Error('User or betting is inactive');
+                }
+
+                const curBalance = toNum(d.balance ?? d.points, 0);
+                const curExposure = toNum(d.exposure, 0);
+                const exposureLimit = toNum(d.exposureLimit, 0);
+
+                if (curBalance < stake) {
+                    throw new Error('Insufficient balance');
+                }
+                if (exposureLimit > 0 && curExposure + stake > exposureLimit) {
+                    throw new Error('Exposure limit exceeded');
+                }
+
+                const nextBalance = curBalance - stake;
+                const nextExposure = curExposure + stake;
+
+                tx.update(userRef, {
+                    balance: nextBalance,
+                    points: nextBalance,
+                    exposure: nextExposure,
+                    lastGame: game || d.lastGame || 'exchange',
+                    lastMatchId: matchId || d.lastMatchId || null,
+                    updatedAt: serverTimestamp()
+                });
+
+                return formatWalletDoc(snap.id, {
+                    ...d,
+                    balance: nextBalance,
+                    points: nextBalance,
+                    exposure: nextExposure
+                });
+            });
+
+            res.json({ success: true, wallet });
+        } catch (err) {
+            console.error('Bet exposure error:', err);
+            res.status(400).json({ success: false, error: err.message });
+        }
+    });
+
+    // SETTLE GAME / MATCH -> RELEASE EXPOSURE & APPLY WIN (+) OR LOSS (-)
+    router.post('/api/wallet/settle', async (req, res) => {
+        const { username, stakeAmount, payoutAmount, game, matchId } = req.body || {};
+        const stake = Math.max(0, toNum(stakeAmount, 0));
+        const payout = Math.max(0, toNum(payoutAmount, 0));
+        const cleanUser = String(username || '').trim();
+
+        if (!cleanUser) {
+            return res.status(400).json({ success: false, error: 'username required' });
+        }
+
+        try {
+            const userRef = doc(db, 'users', cleanUser);
+
+            const result = await runTransaction(db, async (tx) => {
+                const snap = await tx.get(userRef);
+                if (!snap.exists()) {
+                    throw new Error('User not found');
+                }
+                const d = snap.data() || {};
+                const curBalance = toNum(d.balance ?? d.points, 0);
+                const curExposure = toNum(d.exposure, 0);
+                const curPnl = toNum(d.pnl, 0);
+
+                const nextExposure = Math.max(0, curExposure - stake);
+                const nextBalance = curBalance + payout;
+                const netDelta = payout - stake;
+                const nextPnl = curPnl + netDelta;
+
+                tx.update(userRef, {
+                    balance: nextBalance,
+                    points: nextBalance,
+                    exposure: nextExposure,
+                    pnl: nextPnl,
+                    lastGame: game || d.lastGame || 'exchange',
+                    lastMatchId: matchId || d.lastMatchId || null,
+                    updatedAt: serverTimestamp()
+                });
+
+                return {
+                    netDelta,
+                    wallet: formatWalletDoc(snap.id, {
+                        ...d,
+                        balance: nextBalance,
+                        points: nextBalance,
+                        exposure: nextExposure,
+                        pnl: nextPnl
+                    })
+                };
+            });
+
+            res.json({ success: true, netDelta: result.netDelta, wallet: result.wallet });
+        } catch (err) {
+            console.error('Settle error:', err);
+            res.status(400).json({ success: false, error: err.message });
         }
     });
 
@@ -118,7 +279,7 @@ function setupApiRoutes(db) {
                 </body>
                 </html>
             `);
-        } catch(err) {
+        } catch (err) {
             console.error(err);
             res.redirect('/');
         }
@@ -127,4 +288,4 @@ function setupApiRoutes(db) {
     return router;
 }
 
-module.exports =  setupApiRoutes ;
+module.exports = setupApiRoutes;
