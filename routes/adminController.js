@@ -1,5 +1,10 @@
 const { doc, getDoc, setDoc, updateDoc } = require('firebase/firestore');
 
+function toNum(val, fallback = 0) {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+}
+
 async function handleDeposit(req, res, db) {
     const { loggedInUser, clientUsername, amount, txnPassword } = req.body;
     const depositAmount = Number(amount);
@@ -9,28 +14,44 @@ async function handleDeposit(req, res, db) {
     }
 
     try {
-        const adminRef = doc(db, 'users', loggedInUser || 'Soniexchange');
+        const adminKey = loggedInUser || 'Soniexchange';
+        const adminRef = doc(db, 'users', adminKey);
         const adminSnap = await getDoc(adminRef);
 
         if (!adminSnap.exists()) return res.redirect('/');
         const adminData = adminSnap.data();
 
         if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
         const clientSnap = await getDoc(clientRef);
 
         if (!clientSnap.exists()) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
         const clientData = clientSnap.data();
 
-        await updateDoc(clientRef, { points: Number(clientData.points || 0) + depositAmount });
-        await updateDoc(adminRef, { points: Number(adminData.points || 0) - depositAmount });
+        const currentClientBalance = toNum(clientData.balance ?? clientData.points, 0);
+        const currentAdminBalance = toNum(adminData.balance ?? adminData.points, 0);
 
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        const nextClientBalance = currentClientBalance + depositAmount;
+        const nextAdminBalance = currentAdminBalance - depositAmount;
+
+        await updateDoc(clientRef, {
+            balance: nextClientBalance,
+            points: nextClientBalance,
+            exposure: toNum(clientData.exposure, 0),
+            pnl: toNum(clientData.pnl, 0)
+        });
+
+        await updateDoc(adminRef, {
+            balance: nextAdminBalance,
+            points: nextAdminBalance
+        });
+
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     } catch (err) {
         console.error("Deposit Error:", err);
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser || 'Soniexchange')}`);
@@ -46,28 +67,43 @@ async function handleWithdraw(req, res, db) {
     }
 
     try {
-        const adminRef = doc(db, 'users', loggedInUser || 'Soniexchange');
+        const adminKey = loggedInUser || 'Soniexchange';
+        const adminRef = doc(db, 'users', adminKey);
         const adminSnap = await getDoc(adminRef);
 
         if (!adminSnap.exists()) return res.redirect('/');
         const adminData = adminSnap.data();
 
         if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
         const clientSnap = await getDoc(clientRef);
 
         if (!clientSnap.exists()) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
         const clientData = clientSnap.data();
 
-        await updateDoc(clientRef, { points: Number(clientData.points || 0) - withdrawAmount });
-        await updateDoc(adminRef, { points: Number(adminData.points || 0) + withdrawAmount });
+        const currentClientBalance = toNum(clientData.balance ?? clientData.points, 0);
+        const currentAdminBalance = toNum(adminData.balance ?? adminData.points, 0);
 
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        const nextClientBalance = Math.max(0, currentClientBalance - withdrawAmount);
+        const actualWithdrawn = currentClientBalance - nextClientBalance;
+        const nextAdminBalance = currentAdminBalance + actualWithdrawn;
+
+        await updateDoc(clientRef, {
+            balance: nextClientBalance,
+            points: nextClientBalance
+        });
+
+        await updateDoc(adminRef, {
+            balance: nextAdminBalance,
+            points: nextAdminBalance
+        });
+
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     } catch (err) {
         console.error("Withdraw Error:", err);
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser || 'Soniexchange')}`);
@@ -83,25 +119,26 @@ async function handleExposureLimit(req, res, db) {
     }
 
     try {
-        const adminRef = doc(db, 'users', loggedInUser || 'Soniexchange');
+        const adminKey = loggedInUser || 'Soniexchange';
+        const adminRef = doc(db, 'users', adminKey);
         const adminSnap = await getDoc(adminRef);
 
         if (!adminSnap.exists()) return res.redirect('/');
         const adminData = adminSnap.data();
 
         if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
         const clientSnap = await getDoc(clientRef);
 
         if (!clientSnap.exists()) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         await updateDoc(clientRef, { exposureLimit: limitAmount });
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     } catch (err) {
         console.error("Exposure Limit Error:", err);
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser || 'Soniexchange')}`);
@@ -117,25 +154,26 @@ async function handleCreditRef(req, res, db) {
     }
 
     try {
-        const adminRef = doc(db, 'users', loggedInUser || 'Soniexchange');
+        const adminKey = loggedInUser || 'Soniexchange';
+        const adminRef = doc(db, 'users', adminKey);
         const adminSnap = await getDoc(adminRef);
 
         if (!adminSnap.exists()) return res.redirect('/');
         const adminData = adminSnap.data();
 
         if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
         const clientSnap = await getDoc(clientRef);
 
         if (!clientSnap.exists()) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         await updateDoc(clientRef, { creditRef: creditAmount });
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     } catch (err) {
         console.error("Credit Reference Error:", err);
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser || 'Soniexchange')}`);
@@ -150,25 +188,26 @@ async function handlePasswordChange(req, res, db) {
     }
 
     try {
-        const adminRef = doc(db, 'users', loggedInUser || 'Soniexchange');
+        const adminKey = loggedInUser || 'Soniexchange';
+        const adminRef = doc(db, 'users', adminKey);
         const adminSnap = await getDoc(adminRef);
 
         if (!adminSnap.exists()) return res.redirect('/');
         const adminData = adminSnap.data();
 
         if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
         const clientSnap = await getDoc(clientRef);
 
         if (!clientSnap.exists()) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         await updateDoc(clientRef, { password: newPassword });
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     } catch (err) {
         console.error("Password Change Error:", err);
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser || 'Soniexchange')}`);
@@ -183,21 +222,22 @@ async function handleStatusChange(req, res, db) {
     }
 
     try {
-        const adminRef = doc(db, 'users', loggedInUser || 'Soniexchange');
+        const adminKey = loggedInUser || 'Soniexchange';
+        const adminRef = doc(db, 'users', adminKey);
         const adminSnap = await getDoc(adminRef);
 
         if (!adminSnap.exists()) return res.redirect('/');
         const adminData = adminSnap.data();
 
         if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
         const clientSnap = await getDoc(clientRef);
 
         if (!clientSnap.exists()) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
         }
 
         await updateDoc(clientRef, {
@@ -205,7 +245,7 @@ async function handleStatusChange(req, res, db) {
             betActive: betActive === 'true'
         });
 
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     } catch (err) {
         console.error("Change Status Error:", err);
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser || 'Soniexchange')}`);
@@ -232,12 +272,13 @@ async function handleUpdateAdminBalance(req, res, db) {
         }
 
         await updateDoc(userRef, {
+            balance: amount,
             points: amount,
             creditRef: amount
         });
 
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
-    } catch(err) {
+    } catch (err) {
         console.error(err);
         res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
     }
@@ -245,7 +286,7 @@ async function handleUpdateAdminBalance(req, res, db) {
 
 async function handleCreateClient(req, res, db) {
     const { createdBy, clientName, password, creditRef, accountType, txnPassword } = req.body;
-    
+
     if (!clientName || !password) {
         return res.redirect('/soni-view?username=' + encodeURIComponent(createdBy || 'Soniexchange'));
     }
@@ -253,18 +294,22 @@ async function handleCreateClient(req, res, db) {
     try {
         const userRef = doc(db, 'users', clientName.trim());
         const docSnap = await getDoc(userRef);
-        
+
         if (docSnap.exists()) {
             return res.redirect('/soni-view?username=' + encodeURIComponent(createdBy || 'Soniexchange'));
         }
 
+        const initialBalance = Number(creditRef || 0);
+
         await setDoc(userRef, {
             username: clientName.trim(),
             password: password,
-            creditRef: Number(creditRef || 0),
-            points: Number(creditRef || 0),
+            creditRef: initialBalance,
+            balance: initialBalance,
+            points: initialBalance,
             exposure: 0,
-            exposureLimit: Number(creditRef || 0),
+            pnl: 0,
+            exposureLimit: initialBalance,
             role: accountType || 'Client',
             createdBy: createdBy || 'Soniexchange',
             userActive: true,
@@ -276,7 +321,7 @@ async function handleCreateClient(req, res, db) {
         });
 
         res.redirect('/soni-view?username=' + encodeURIComponent(createdBy || 'Soniexchange'));
-    } catch(err) {
+    } catch (err) {
         console.error(err);
         res.redirect('/soni-view?username=' + encodeURIComponent(createdBy || 'Soniexchange'));
     }
