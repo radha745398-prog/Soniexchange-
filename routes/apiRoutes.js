@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const axios = require('axios');
-const { doc, getDoc, collection, getDocs, query, where, runTransaction, serverTimestamp } = require('firebase/firestore');
+const { doc, getDoc, setDoc, collection, getDocs, query, where, runTransaction, serverTimestamp } = require('firebase/firestore');
 const { getHeaderAndSidebar, getModalsHTML, getModalScriptsJS } = require('../frontend/uiComponents');
 
 function toNum(v, fallback = 0) {
@@ -27,6 +27,52 @@ function formatWalletDoc(id, d = {}) {
         betActive: d.betActive !== false,
         createdBy: d.createdBy || 'Soniexchange'
     };
+}
+
+async function resolveUserDoc(db, rawUsername, { createIfMissing = false } = {}) {
+    const cleanName = String(rawUsername || '').trim();
+    if (!cleanName) return null;
+
+    // 1. Exact document ID match
+    const exactRef = doc(db, 'users', cleanName);
+    const exactSnap = await getDoc(exactRef);
+    if (exactSnap.exists()) {
+        return { ref: exactRef, id: exactSnap.id, data: exactSnap.data() || {} };
+    }
+
+    // 2. Case-insensitive match across users collection (id or username field)
+    const lowerTarget = cleanName.toLowerCase();
+    const allSnap = await getDocs(collection(db, 'users'));
+    for (const docItem of allSnap.docs) {
+        const d = docItem.data() || {};
+        const docIdLower = String(docItem.id || '').trim().toLowerCase();
+        const fieldNameLower = String(d.username || '').trim().toLowerCase();
+        if (docIdLower === lowerTarget || fieldNameLower === lowerTarget) {
+            return { ref: docItem.ref, id: docItem.id, data: d };
+        }
+    }
+
+    // 3. Optional auto-create so wallet calls don't fail with "User not found"
+    if (createIfMissing) {
+        const freshUser = {
+            username: cleanName,
+            role: 'Client',
+            balance: 0,
+            points: 0,
+            exposure: 0,
+            pnl: 0,
+            creditRef: 0,
+            exposureLimit: 0,
+            userActive: true,
+            betActive: true,
+            createdBy: 'Soniexchange',
+            createdAt: new Date().toISOString()
+        };
+        await setDoc(exactRef, freshUser);
+        return { ref: exactRef, id: cleanName, data: freshUser };
+    }
+
+    return null;
 }
 
 function setupApiRoutes(db) {
@@ -68,11 +114,9 @@ function setupApiRoutes(db) {
         if (!username) return res.json({ success: false });
 
         try {
-            const userRef = doc(db, 'users', username);
-            const docSnap = await getDoc(userRef);
-
-            if (docSnap.exists()) {
-                return res.json({ success: true, user: formatWalletDoc(docSnap.id, docSnap.data()) });
+            const resolved = await resolveUserDoc(db, username, { createIfMissing: false });
+            if (resolved) {
+                return res.json({ success: true, user: formatWalletDoc(resolved.id, resolved.data) });
             }
             res.json({ success: false });
         } catch (err) {
@@ -87,12 +131,11 @@ function setupApiRoutes(db) {
         if (!username) return res.status(400).json({ success: false, error: 'username required' });
 
         try {
-            const userRef = doc(db, 'users', username);
-            const docSnap = await getDoc(userRef);
-            if (!docSnap.exists()) {
+            const resolved = await resolveUserDoc(db, username, { createIfMissing: true });
+            if (!resolved) {
                 return res.status(404).json({ success: false, error: 'User not found' });
             }
-            return res.json({ success: true, wallet: formatWalletDoc(docSnap.id, docSnap.data()) });
+            return res.json({ success: true, wallet: formatWalletDoc(resolved.id, resolved.data) });
         } catch (err) {
             console.error('Get wallet error:', err);
             res.status(500).json({ success: false, error: err.message });
@@ -110,10 +153,13 @@ function setupApiRoutes(db) {
         }
 
         try {
-            const userRef = doc(db, 'users', cleanUser);
+            const resolved = await resolveUserDoc(db, cleanUser, { createIfMissing: false });
+            if (!resolved) {
+                return res.status(404).json({ success: false, error: 'User not found' });
+            }
 
             const wallet = await runTransaction(db, async (tx) => {
-                const snap = await tx.get(userRef);
+                const snap = await tx.get(resolved.ref);
                 if (!snap.exists()) {
                     throw new Error('User not found');
                 }
@@ -136,7 +182,7 @@ function setupApiRoutes(db) {
                 const nextBalance = curBalance - stake;
                 const nextExposure = curExposure + stake;
 
-                tx.update(userRef, {
+                tx.update(resolved.ref, {
                     balance: nextBalance,
                     points: nextBalance,
                     exposure: nextExposure,
@@ -172,10 +218,13 @@ function setupApiRoutes(db) {
         }
 
         try {
-            const userRef = doc(db, 'users', cleanUser);
+            const resolved = await resolveUserDoc(db, cleanUser, { createIfMissing: false });
+            if (!resolved) {
+                return res.status(404).json({ success: false, error: 'User not found' });
+            }
 
             const result = await runTransaction(db, async (tx) => {
-                const snap = await tx.get(userRef);
+                const snap = await tx.get(resolved.ref);
                 if (!snap.exists()) {
                     throw new Error('User not found');
                 }
@@ -189,7 +238,7 @@ function setupApiRoutes(db) {
                 const netDelta = payout - stake;
                 const nextPnl = curPnl + netDelta;
 
-                tx.update(userRef, {
+                tx.update(resolved.ref, {
                     balance: nextBalance,
                     points: nextBalance,
                     exposure: nextExposure,
