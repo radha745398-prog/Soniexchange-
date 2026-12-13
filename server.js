@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const session = require('express-session');
+const { doc, getDoc, setDoc, updateDoc } = require('firebase/firestore');
 const { db } = require('./config/firebase');
 const { initTelegramBot } = require('./services/telegramBot');
 const setupAuthRoutes = require('./routes/authRoutes');
@@ -29,57 +30,119 @@ const getBotInstance = () => {
 };
 getBotInstance();
 
+// Ensure user document exists with balance & exposure fields
+async function ensureUserWalletDoc(username, role = 'Client') {
+  const cleanName = String(username || '').trim();
+  if (!cleanName) return null;
+
+  const userRef = doc(db, 'users', cleanName);
+  const snap = await getDoc(userRef);
+
+  if (!snap.exists()) {
+    const newUser = {
+      username: cleanName,
+      role,
+      balance: 0,
+      points: 0,
+      exposure: 0,
+      pnl: 0,
+      userActive: true,
+      betActive: true,
+      createdAt: new Date().toISOString()
+    };
+    await setDoc(userRef, newUser);
+    return newUser;
+  }
+
+  const data = snap.data() || {};
+  const bal = Number.isFinite(Number(data.balance))
+    ? Number(data.balance)
+    : (Number.isFinite(Number(data.points)) ? Number(data.points) : 0);
+  const exp = Number.isFinite(Number(data.exposure)) ? Number(data.exposure) : 0;
+
+  if (data.balance === undefined || data.exposure === undefined) {
+    await updateDoc(userRef, {
+      balance: bal,
+      points: bal,
+      exposure: exp,
+      pnl: Number.isFinite(Number(data.pnl)) ? Number(data.pnl) : 0
+    });
+  }
+
+  return { ...data, username: data.username || cleanName, balance: bal, exposure: exp };
+}
+
 // ==========================================
 // 1. ADMIN SWITCH TO CLIENT ROUTE (Smart Role & Domain Redirect)
 // ==========================================
-app.get('/switch-to-client', (req, res) => {
-    const targetUser = req.query.user || 'Client';
-    const accountType = (req.query.type || 'Client').toLowerCase();
+app.get('/switch-to-client', async (req, res) => {
+  const targetUser = (req.query.user || 'Client').trim();
+  const accountType = (req.query.type || 'Client').toLowerCase();
 
-    // Agar account type Master ya Super Master hai, toh unhe admin panel ke andar hi rakho
-    if (accountType.includes('master') || accountType.includes('super') || accountType.includes('admin')) {
-        return res.redirect(`/admin-dashboard?user=${encodeURIComponent(targetUser)}`);
-    }
+  try {
+    await ensureUserWalletDoc(targetUser, accountType.includes('master') ? 'Master' : 'Client');
+  } catch (err) {
+    console.error('Switch ensure user error:', err);
+  }
 
-    // Aur agar strict Client hai, toh seedha uske alag domain par VIP bypass token ke sath bhej do
-    const masterAdminKey = 'soni_super_admin_secret_key_2026';
-    res.redirect(`https://soniexchange-client.onrender.com/dashboard?user=${encodeURIComponent(targetUser)}&admin_token=${masterAdminKey}`);
+  if (accountType.includes('master') || accountType.includes('super') || accountType.includes('admin')) {
+    return res.redirect(`/admin-dashboard?user=${encodeURIComponent(targetUser)}`);
+  }
+
+  const masterAdminKey = 'soni_super_admin_secret_key_2026';
+  res.redirect(`https://soniexchange-client.onrender.com/dashboard?user=${encodeURIComponent(targetUser)}&admin_token=${masterAdminKey}`);
 });
 
 // ==========================================
 // 2. CLIENT PORTAL DASHBOARD (Game/Betting UI for clients)
 // ==========================================
-app.get('/client-portal-dashboard', (req, res) => {
-    const username = req.query.user || 'Client';
-    
-    // Yahan client ka asli game/betting dashboard render hoga
-    res.send(`
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-            <meta charset="UTF-8">
-            <title>Client Dashboard - Soniexchange</title>
-            <script src="https://cdn.tailwindcss.com"></script>
-            <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        </head>
-        <body class="bg-gray-900 text-white min-h-screen p-6">
-            <div class="max-w-4xl mx-auto bg-gray-800 p-6 rounded-lg shadow-lg border border-gray-700">
-                <div class="flex justify-between items-center border-b border-gray-700 pb-4 mb-4">
-                    <h1 class="text-xl font-bold text-green-400">SONIEXCHANGE - Client Dashboard</h1>
-                    <span class="bg-blue-600 px-3 py-1 rounded text-sm font-semibold">User: ${username}</span>
-                </div>
-                <div class="space-y-4">
-                    <p class="text-gray-300">Aap successfully admin panel se is client ID par switch ho chuke hain (Bina password ke).</p>
-                    <div class="bg-gray-900 p-4 rounded border border-gray-700">
-                        <h2 class="font-bold text-yellow-400 mb-2">Live Matches & Odds</h2>
-                        <p class="text-xs text-gray-400">Yahan aapka live cricket aur betting interface load hoga.</p>
-                    </div>
-                    <a href="javascript:window.close();" class="inline-block bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded text-sm font-bold">Close Window / Go Back</a>
-                </div>
-            </div>
-        </body>
-        </html>
-    `);
+app.get('/client-portal-dashboard', async (req, res) => {
+  const username = (req.query.user || 'Client').trim();
+  let wallet = { balance: 0, exposure: 0 };
+
+  try {
+    const userDoc = await ensureUserWalletDoc(username, 'Client');
+    if (userDoc) {
+      wallet = {
+        balance: Number(userDoc.balance || 0),
+        exposure: Number(userDoc.exposure || 0)
+      };
+    }
+  } catch (err) {
+    console.error('Portal wallet load error:', err);
+  }
+
+  res.send(`
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="UTF-8">
+      <title>Client Dashboard - Soniexchange</title>
+      <script src="https://cdn.tailwindcss.com"></script>
+      <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    </head>
+    <body class="bg-gray-900 text-white min-h-screen p-6">
+      <div class="max-w-4xl mx-auto bg-gray-800 p-6 rounded-lg shadow-lg border border-gray-700">
+        <div class="flex justify-between items-center border-b border-gray-700 pb-4 mb-4">
+          <h1 class="text-xl font-bold text-green-400">SONIEXCHANGE - Client Dashboard</h1>
+          <div class="flex items-center space-x-3 text-xs">
+            <span class="bg-gray-900 px-3 py-1.5 rounded border border-gray-700">Balance: <strong class="text-green-400">${wallet.balance.toLocaleString()}</strong></span>
+            <span class="bg-gray-900 px-3 py-1.5 rounded border border-gray-700">Exp: <strong class="text-red-400">${wallet.exposure.toLocaleString()}</strong></span>
+            <span class="bg-blue-600 px-3 py-1 rounded text-sm font-semibold">User: ${username}</span>
+          </div>
+        </div>
+        <div class="space-y-4">
+          <p class="text-gray-300">Aap successfully admin panel se is client ID par switch ho chuke hain.</p>
+          <div class="bg-gray-900 p-4 rounded border border-gray-700">
+            <h2 class="font-bold text-yellow-400 mb-2">Live Matches & Odds</h2>
+            <p class="text-xs text-gray-400">Yahan aapka live cricket aur betting interface load hoga.</p>
+          </div>
+          <a href="javascript:window.close();" class="inline-block bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded text-sm font-bold">Close Window / Go Back</a>
+        </div>
+      </div>
+    </body>
+    </html>
+  `);
 });
 
 // Mount Modular Routes
