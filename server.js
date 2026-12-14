@@ -30,6 +30,12 @@ const getBotInstance = () => {
 };
 getBotInstance();
 
+function roundPts(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Number(Math.max(0, num).toFixed(2));
+}
+
 // Ensure user document exists with balance & exposure fields
 async function ensureUserWalletDoc(username, role = 'Client') {
   const cleanName = String(username || '').trim();
@@ -56,11 +62,11 @@ async function ensureUserWalletDoc(username, role = 'Client') {
 
   const data = snap.data() || {};
   const bal = Number.isFinite(Number(data.balance))
-    ? Number(data.balance)
-    : (Number.isFinite(Number(data.points)) ? Number(data.points) : 0);
-  const exp = Number.isFinite(Number(data.exposure)) ? Number(data.exposure) : 0;
+    ? roundPts(data.balance)
+    : (Number.isFinite(Number(data.points)) ? roundPts(data.points) : 0);
+  const exp = Number.isFinite(Number(data.exposure)) ? roundPts(data.exposure) : 0;
 
-  if (data.balance === undefined || data.exposure === undefined) {
+  if (data.balance === undefined || data.exposure === undefined || data.points === undefined) {
     await updateDoc(userRef, {
       balance: bal,
       points: bal,
@@ -69,8 +75,138 @@ async function ensureUserWalletDoc(username, role = 'Client') {
     });
   }
 
-  return { ...data, username: data.username || cleanName, balance: bal, exposure: exp };
+  return { ...data, username: data.username || cleanName, balance: bal, points: bal, exposure: exp };
 }
+
+// ==========================================
+// 0. UNIVERSAL WALLET SYNC API (ALL USERS: ID 1 .. 1000+)
+// ==========================================
+app.get('/api/wallet/:username', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const username = String(req.params.username || 'Client').trim() || 'Client';
+    const userDoc = await ensureUserWalletDoc(username, 'Client');
+    const wallet = {
+      username,
+      balance: roundPts(userDoc?.balance ?? userDoc?.points ?? 0),
+      exposure: roundPts(userDoc?.exposure ?? 0)
+    };
+    return res.json({ success: true, wallet });
+  } catch (err) {
+    console.error('GET /api/wallet error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.post('/api/wallet/sync', async (req, res) => {
+  try {
+    const username = String(req.body?.username || 'Client').trim() || 'Client';
+    const existing = await ensureUserWalletDoc(username, 'Client');
+    const currentBal = roundPts(existing?.balance ?? existing?.points ?? 0);
+    const currentExp = roundPts(existing?.exposure ?? 0);
+    const force = Boolean(req.body?.force);
+
+    let nextBalance = currentBal;
+    if (req.body?.balance !== undefined && req.body?.balance !== null) {
+      const incomingBal = roundPts(req.body.balance);
+      if (force || incomingBal > 0 || currentBal === 0) {
+        nextBalance = incomingBal;
+      }
+    }
+
+    const nextExposure = (req.body?.exposure !== undefined && req.body?.exposure !== null)
+      ? roundPts(req.body.exposure)
+      : currentExp;
+
+    await updateDoc(doc(db, 'users', username), {
+      balance: nextBalance,
+      points: nextBalance,
+      exposure: nextExposure,
+      updatedAt: new Date().toISOString()
+    });
+
+    return res.json({
+      success: true,
+      wallet: { username, balance: nextBalance, exposure: nextExposure }
+    });
+  } catch (err) {
+    console.error('POST /api/wallet/sync error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.post('/api/wallet/bet', async (req, res) => {
+  try {
+    const username = String(req.body?.username || 'Client').trim() || 'Client';
+    const amount = roundPts(req.body?.amount);
+    if (amount <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid bet amount' });
+    }
+
+    const existing = await ensureUserWalletDoc(username, 'Client');
+    const currentBal = roundPts(existing?.balance ?? existing?.points ?? 0);
+    const currentExp = roundPts(existing?.exposure ?? 0);
+
+    if (currentBal < amount) {
+      return res.status(400).json({
+        success: false,
+        message: 'Insufficient balance',
+        wallet: { username, balance: currentBal, exposure: currentExp }
+      });
+    }
+
+    const nextBalance = roundPts(currentBal - amount);
+    const nextExposure = roundPts(currentExp + amount);
+
+    await updateDoc(doc(db, 'users', username), {
+      balance: nextBalance,
+      points: nextBalance,
+      exposure: nextExposure,
+      updatedAt: new Date().toISOString()
+    });
+
+    return res.json({
+      success: true,
+      wallet: { username, balance: nextBalance, exposure: nextExposure }
+    });
+  } catch (err) {
+    console.error('POST /api/wallet/bet error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.post('/api/wallet/settle', async (req, res) => {
+  try {
+    const username = String(req.body?.username || 'Client').trim() || 'Client';
+    const payout = roundPts(req.body?.payout || 0);
+    const stakeReleased = roundPts(req.body?.stakeReleased || 0);
+    const releaseAll = Boolean(req.body?.releaseAll);
+
+    const existing = await ensureUserWalletDoc(username, 'Client');
+    const currentBal = roundPts(existing?.balance ?? existing?.points ?? 0);
+    const currentExp = roundPts(existing?.exposure ?? 0);
+
+    const nextBalance = roundPts(currentBal + payout);
+    const nextExposure = releaseAll
+      ? 0
+      : roundPts(currentExp - stakeReleased);
+
+    await updateDoc(doc(db, 'users', username), {
+      balance: nextBalance,
+      points: nextBalance,
+      exposure: nextExposure,
+      updatedAt: new Date().toISOString()
+    });
+
+    return res.json({
+      success: true,
+      wallet: { username, balance: nextBalance, exposure: nextExposure }
+    });
+  } catch (err) {
+    console.error('POST /api/wallet/settle error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
 
 // ==========================================
 // 1. ADMIN SWITCH TO CLIENT ROUTE (Smart Role & Domain Redirect)
