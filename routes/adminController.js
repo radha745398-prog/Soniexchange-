@@ -9,25 +9,67 @@ function getBalance(userDoc = {}) {
     return num(userDoc.balance ?? userDoc.points, 0);
 }
 
+function normalizeTxnPass(val) {
+    return String(val ?? '').trim();
+}
+
+function isSuperAdminActor(actorKey, actorData = {}) {
+    const cleanKey = String(actorKey || '').trim().toLowerCase();
+    const role = String(actorData.role || '').trim().toLowerCase();
+    return cleanKey === 'soniexchange' || role === 'admin' || role === 'superadmin';
+}
+
+async function verifyActorPermission(db, actorKey, enteredTxnPass) {
+    const cleanActor = String(actorKey || '').trim();
+    if (!cleanActor) {
+        return { ok: false, redirectTo: '/' };
+    }
+
+    const actorRef = doc(db, 'users', cleanActor);
+    const actorSnap = await getDoc(actorRef);
+    if (!actorSnap.exists()) {
+        return { ok: false, redirectTo: '/' };
+    }
+
+    const actorData = actorSnap.data() || {};
+
+    // Admin ke liye koi rok-tok nahi
+    if (isSuperAdminActor(cleanActor, actorData)) {
+        return { ok: true, actorData, actorRef, isAdmin: true };
+    }
+
+    // Super / Master ke liye apna exact 6-digit txnPassword zaroori hai
+    const expectedTxnPass = normalizeTxnPass(actorData.txnPassword);
+    const providedTxnPass = normalizeTxnPass(enteredTxnPass);
+
+    if (!expectedTxnPass || !providedTxnPass || providedTxnPass !== expectedTxnPass) {
+        return {
+            ok: false,
+            redirectTo: `/soni-view?username=${encodeURIComponent(cleanActor)}&error=invalid_txn_password`
+        };
+    }
+
+    return { ok: true, actorData, actorRef, isAdmin: false };
+}
+
 // Admin / Master / Super se Client/User ko balance dena (Deposit)
 async function handleDeposit(req, res, db) {
     const { loggedInUser, clientUsername, amount, txnPassword } = req.body;
     const depositAmount = Number(amount);
-    const senderKey = (loggedInUser || 'Soniexchange').trim();
+    const senderKey = (loggedInUser || req.session?.loggedInUser || 'Soniexchange').trim();
 
     if (isNaN(depositAmount) || depositAmount <= 0 || !clientUsername) {
         return res.redirect(`/soni-view?username=${encodeURIComponent(senderKey)}`);
     }
 
     try {
-        const senderRef = doc(db, 'users', senderKey);
-        const senderSnap = await getDoc(senderRef);
-        if (!senderSnap.exists()) return res.redirect('/');
-        const senderData = senderSnap.data();
-
-        if (senderData.txnPassword && senderData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(senderKey)}`);
+        const authCheck = await verifyActorPermission(db, senderKey, txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
         }
+
+        const senderData = authCheck.actorData;
+        const senderRef = authCheck.actorRef;
 
         const receiverRef = doc(db, 'users', clientUsername.trim());
         const receiverSnap = await getDoc(receiverRef);
@@ -69,21 +111,20 @@ async function handleDeposit(req, res, db) {
 async function handleWithdraw(req, res, db) {
     const { loggedInUser, clientUsername, amount, txnPassword } = req.body;
     const withdrawAmount = Number(amount);
-    const senderKey = (loggedInUser || 'Soniexchange').trim();
+    const senderKey = (loggedInUser || req.session?.loggedInUser || 'Soniexchange').trim();
 
     if (isNaN(withdrawAmount) || withdrawAmount <= 0 || !clientUsername) {
         return res.redirect(`/soni-view?username=${encodeURIComponent(senderKey)}`);
     }
 
     try {
-        const senderRef = doc(db, 'users', senderKey);
-        const senderSnap = await getDoc(senderRef);
-        if (!senderSnap.exists()) return res.redirect('/');
-        const senderData = senderSnap.data();
-
-        if (senderData.txnPassword && senderData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(senderKey)}`);
+        const authCheck = await verifyActorPermission(db, senderKey, txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
         }
+
+        const senderData = authCheck.actorData;
+        const senderRef = authCheck.actorRef;
 
         const receiverRef = doc(db, 'users', clientUsername.trim());
         const receiverSnap = await getDoc(receiverRef);
@@ -119,20 +160,16 @@ async function handleWithdraw(req, res, db) {
 async function handleExposureLimit(req, res, db) {
     const { loggedInUser, clientUsername, newLimit, txnPassword } = req.body;
     const limitAmount = Number(newLimit);
-    const adminKey = (loggedInUser || 'Soniexchange').trim();
+    const adminKey = (loggedInUser || req.session?.loggedInUser || 'Soniexchange').trim();
 
     if (isNaN(limitAmount) || limitAmount < 0 || !clientUsername) {
         return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     }
 
     try {
-        const adminRef = doc(db, 'users', adminKey);
-        const adminSnap = await getDoc(adminRef);
-        if (!adminSnap.exists()) return res.redirect('/');
-        const adminData = adminSnap.data();
-
-        if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
+        const authCheck = await verifyActorPermission(db, adminKey, txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
@@ -152,20 +189,16 @@ async function handleExposureLimit(req, res, db) {
 async function handleCreditRef(req, res, db) {
     const { loggedInUser, clientUsername, newCredit, txnPassword } = req.body;
     const creditAmount = Number(newCredit);
-    const adminKey = (loggedInUser || 'Soniexchange').trim();
+    const adminKey = (loggedInUser || req.session?.loggedInUser || 'Soniexchange').trim();
 
     if (isNaN(creditAmount) || creditAmount < 0 || !clientUsername) {
         return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     }
 
     try {
-        const adminRef = doc(db, 'users', adminKey);
-        const adminSnap = await getDoc(adminRef);
-        if (!adminSnap.exists()) return res.redirect('/');
-        const adminData = adminSnap.data();
-
-        if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
+        const authCheck = await verifyActorPermission(db, adminKey, txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
@@ -184,20 +217,16 @@ async function handleCreditRef(req, res, db) {
 
 async function handlePasswordChange(req, res, db) {
     const { loggedInUser, clientUsername, newPassword, confirmPassword, txnPassword } = req.body;
-    const adminKey = (loggedInUser || 'Soniexchange').trim();
+    const adminKey = (loggedInUser || req.session?.loggedInUser || 'Soniexchange').trim();
 
     if (!clientUsername || !newPassword || newPassword !== confirmPassword) {
         return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     }
 
     try {
-        const adminRef = doc(db, 'users', adminKey);
-        const adminSnap = await getDoc(adminRef);
-        if (!adminSnap.exists()) return res.redirect('/');
-        const adminData = adminSnap.data();
-
-        if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
+        const authCheck = await verifyActorPermission(db, adminKey, txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
@@ -216,20 +245,16 @@ async function handlePasswordChange(req, res, db) {
 
 async function handleStatusChange(req, res, db) {
     const { loggedInUser, clientUsername, userActive, betActive, txnPassword } = req.body;
-    const adminKey = (loggedInUser || 'Soniexchange').trim();
+    const adminKey = (loggedInUser || req.session?.loggedInUser || 'Soniexchange').trim();
 
     if (!clientUsername) {
         return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     }
 
     try {
-        const adminRef = doc(db, 'users', adminKey);
-        const adminSnap = await getDoc(adminRef);
-        if (!adminSnap.exists()) return res.redirect('/');
-        const adminData = adminSnap.data();
-
-        if (adminData.txnPassword && adminData.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
+        const authCheck = await verifyActorPermission(db, adminKey, txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
         }
 
         const clientRef = doc(db, 'users', clientUsername.trim());
@@ -254,20 +279,20 @@ async function handleStatusChange(req, res, db) {
 async function handleUpdateAdminBalance(req, res, db) {
     const { loggedInUser, newBalance, txnPassword } = req.body;
     const amount = Number(newBalance);
+    const adminKey = (loggedInUser || req.session?.loggedInUser || 'Soniexchange').trim();
 
-    if (isNaN(amount) || amount < 0 || loggedInUser !== 'Soniexchange') {
-        return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser || 'Soniexchange')}`);
+    if (isNaN(amount) || amount < 0 || adminKey !== 'Soniexchange') {
+        return res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     }
 
     try {
-        const userRef = doc(db, 'users', 'Soniexchange');
-        const docSnap = await getDoc(userRef);
-        if (!docSnap.exists()) return res.redirect('/');
-        const user = docSnap.data();
-
-        if (user.txnPassword && user.txnPassword !== txnPassword) {
-            return res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        const authCheck = await verifyActorPermission(db, 'Soniexchange', txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
         }
+
+        const user = authCheck.actorData;
+        const userRef = authCheck.actorRef;
 
         await updateDoc(userRef, {
             balance: amount,
@@ -277,33 +302,43 @@ async function handleUpdateAdminBalance(req, res, db) {
             pnl: num(user.pnl, 0)
         });
 
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     } catch (err) {
         console.error(err);
-        res.redirect(`/soni-view?username=${encodeURIComponent(loggedInUser)}`);
+        res.redirect(`/soni-view?username=${encodeURIComponent(adminKey)}`);
     }
 }
 
-// Naya Client / Master / Super banane par starting balance `0` (phir Deposit se balance milega)
+// Naya Client / Master / Super banane ka logic:
+// - Admin: bina rok-tok ke bana sakta hai
+// - Super / Master: apna 6-digit txnPassword match karega tabhi banega, random number se nahi
 async function handleCreateClient(req, res, db) {
     const { createdBy, clientName, password, creditRef, accountType, txnPassword } = req.body;
-    const creatorKey = (createdBy || 'Soniexchange').trim();
+    const creatorKey = (createdBy || req.session?.loggedInUser || 'Soniexchange').trim();
+    const cleanClientName = String(clientName || '').trim();
+    const targetRole = String(accountType || 'Client').trim();
 
-    if (!clientName || !password) {
+    if (!cleanClientName || !password) {
         return res.redirect('/soni-view?username=' + encodeURIComponent(creatorKey));
     }
 
     try {
-        const userRef = doc(db, 'users', clientName.trim());
+        const authCheck = await verifyActorPermission(db, creatorKey, txnPassword);
+        if (!authCheck.ok) {
+            return res.redirect(authCheck.redirectTo);
+        }
+
+        const userRef = doc(db, 'users', cleanClientName);
         const docSnap = await getDoc(userRef);
         if (docSnap.exists()) {
             return res.redirect('/soni-view?username=' + encodeURIComponent(creatorKey));
         }
 
         const refAmount = num(creditRef, 0);
+        const isClientRole = targetRole.toLowerCase() === 'client' || targetRole.toLowerCase() === 'user';
 
         await setDoc(userRef, {
-            username: clientName.trim(),
+            username: cleanClientName,
             password: password,
             creditRef: refAmount,
             balance: 0,
@@ -311,13 +346,14 @@ async function handleCreateClient(req, res, db) {
             exposure: 0,
             pnl: 0,
             exposureLimit: refAmount,
-            role: accountType || 'Client',
+            role: targetRole || 'Client',
             createdBy: creatorKey,
             userActive: true,
             betActive: true,
             defaultPct: 0,
-            txnPassword: txnPassword || '',
+            txnPassword: '',
             mustChangePassword: true,
+            isPlayerUI: isClientRole,
             createdAt: new Date().toISOString()
         });
 
