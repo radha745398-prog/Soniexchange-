@@ -9,8 +9,37 @@ const setupAdminRoutes = require('./routes/adminRoutes');
 const setupApiRoutes = require('./routes/apiRoutes');
 
 const app = express();
+
+const ALLOWED_CLIENT_ORIGINS = new Set([
+  'https://soniexchange-client.onrender.com',
+  'https://soniexchange-1.onrender.com'
+]);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_CLIENT_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  } else if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', 'https://soniexchange-client.onrender.com');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
+app.use(cors({
+  origin: (origin, callback) => callback(null, true),
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
 app.use(express.json());
-app.use(cors());
 app.use(express.urlencoded({ extended: true }));
 
 app.use(session({
@@ -82,7 +111,9 @@ async function ensureUserWalletDoc(username, role = 'Client') {
 // 0. UNIVERSAL WALLET SYNC API (ALL USERS: ID 1 .. 1000+)
 // ==========================================
 app.get('/api/wallet/:username', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   try {
     const username = String(req.params.username || 'Client').trim() || 'Client';
     const userDoc = await ensureUserWalletDoc(username, 'Client');
@@ -91,7 +122,11 @@ app.get('/api/wallet/:username', async (req, res) => {
       balance: roundPts(userDoc?.balance ?? userDoc?.points ?? 0),
       exposure: roundPts(userDoc?.exposure ?? 0)
     };
-    return res.json({ success: true, wallet });
+    return res.json({
+      success: true,
+      availableMargin: roundPts(wallet.balance - wallet.exposure),
+      wallet
+    });
   } catch (err) {
     console.error('GET /api/wallet error:', err);
     return res.status(500).json({ success: false, message: err.message });
@@ -127,6 +162,7 @@ app.post('/api/wallet/sync', async (req, res) => {
 
     return res.json({
       success: true,
+      availableMargin: roundPts(nextBalance - nextExposure),
       wallet: { username, balance: nextBalance, exposure: nextExposure }
     });
   } catch (err) {
@@ -146,28 +182,31 @@ app.post('/api/wallet/bet', async (req, res) => {
     const existing = await ensureUserWalletDoc(username, 'Client');
     const currentBal = roundPts(existing?.balance ?? existing?.points ?? 0);
     const currentExp = roundPts(existing?.exposure ?? 0);
+    const availableMargin = roundPts(currentBal - currentExp);
 
-    if (currentBal < amount) {
+    if (availableMargin < amount) {
       return res.status(400).json({
         success: false,
-        message: 'Insufficient balance',
+        code: 'EXPOSURE_LIMIT_REACHED',
+        message: 'Insufficient balance / exposure limit reached',
+        availableMargin,
         wallet: { username, balance: currentBal, exposure: currentExp }
       });
     }
 
-    const nextBalance = roundPts(currentBal - amount);
     const nextExposure = roundPts(currentExp + amount);
 
     await updateDoc(doc(db, 'users', username), {
-      balance: nextBalance,
-      points: nextBalance,
+      balance: currentBal,
+      points: currentBal,
       exposure: nextExposure,
       updatedAt: new Date().toISOString()
     });
 
     return res.json({
       success: true,
-      wallet: { username, balance: nextBalance, exposure: nextExposure }
+      availableMargin: roundPts(currentBal - nextExposure),
+      wallet: { username, balance: currentBal, exposure: nextExposure }
     });
   } catch (err) {
     console.error('POST /api/wallet/bet error:', err);
@@ -179,17 +218,26 @@ app.post('/api/wallet/settle', async (req, res) => {
   try {
     const username = String(req.body?.username || 'Client').trim() || 'Client';
     const payout = roundPts(req.body?.payout || 0);
+    const lossAmount = roundPts(req.body?.lossAmount || 0);
     const stakeReleased = roundPts(req.body?.stakeReleased || 0);
-    const releaseAll = Boolean(req.body?.releaseAll);
+    const releaseAll = Boolean(req.body?.releaseAll || req.body?.clearExposure);
 
     const existing = await ensureUserWalletDoc(username, 'Client');
     const currentBal = roundPts(existing?.balance ?? existing?.points ?? 0);
     const currentExp = roundPts(existing?.exposure ?? 0);
 
-    const nextBalance = roundPts(currentBal + payout);
-    const nextExposure = releaseAll
-      ? 0
-      : roundPts(currentExp - stakeReleased);
+    const effectiveRelease = releaseAll
+      ? currentExp
+      : (stakeReleased > 0 ? Math.min(currentExp, stakeReleased) : Math.min(currentExp, lossAmount || payout));
+
+    const nextExposure = roundPts(currentExp - effectiveRelease);
+
+    let nextBalance = currentBal;
+    if (payout > 0) {
+      nextBalance = roundPts(currentBal + payout);
+    } else if (lossAmount > 0) {
+      nextBalance = roundPts(currentBal - lossAmount);
+    }
 
     await updateDoc(doc(db, 'users', username), {
       balance: nextBalance,
@@ -200,6 +248,7 @@ app.post('/api/wallet/settle', async (req, res) => {
 
     return res.json({
       success: true,
+      availableMargin: roundPts(nextBalance - nextExposure),
       wallet: { username, balance: nextBalance, exposure: nextExposure }
     });
   } catch (err) {
