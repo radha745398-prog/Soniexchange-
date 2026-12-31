@@ -217,6 +217,8 @@ app.post('/api/wallet/bet', async (req, res) => {
 app.post('/api/wallet/settle', async (req, res) => {
   try {
     const username = String(req.body?.username || 'Client').trim() || 'Client';
+    const game = String(req.body?.game || 'GAME').trim() || 'GAME';
+    const roundId = String(req.body?.roundId || '').trim();
     const payout = roundPts(req.body?.payout || 0);
     const lossAmount = roundPts(req.body?.lossAmount || 0);
     const stakeReleased = roundPts(req.body?.stakeReleased || 0);
@@ -225,6 +227,28 @@ app.post('/api/wallet/settle', async (req, res) => {
     const existing = await ensureUserWalletDoc(username, 'Client');
     const currentBal = roundPts(existing?.balance ?? existing?.points ?? 0);
     const currentExp = roundPts(existing?.exposure ?? 0);
+
+    const settleKey = roundId ? `${username}_${game}_${roundId}` : '';
+    const settleRef = settleKey ? doc(db, 'wallet_settlements', settleKey) : null;
+
+    if (settleRef) {
+      const settleSnap = await getDoc(settleRef);
+      if (settleSnap.exists()) {
+        const nextExpAfterDup = releaseAll ? 0 : currentExp;
+        if (nextExpAfterDup !== currentExp) {
+          await updateDoc(doc(db, 'users', username), {
+            exposure: nextExpAfterDup,
+            updatedAt: new Date().toISOString()
+          });
+        }
+        return res.json({
+          success: true,
+          alreadySettled: true,
+          availableMargin: roundPts(currentBal - nextExpAfterDup),
+          wallet: { username, balance: currentBal, exposure: nextExpAfterDup }
+        });
+      }
+    }
 
     const effectiveRelease = releaseAll
       ? currentExp
@@ -245,6 +269,17 @@ app.post('/api/wallet/settle', async (req, res) => {
       exposure: nextExposure,
       updatedAt: new Date().toISOString()
     });
+
+    if (settleRef) {
+      await setDoc(settleRef, {
+        username,
+        game,
+        roundId,
+        payout,
+        lossAmount,
+        settledAt: new Date().toISOString()
+      });
+    }
 
     return res.json({
       success: true,
